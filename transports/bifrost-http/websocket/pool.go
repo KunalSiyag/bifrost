@@ -86,6 +86,7 @@ func (p *Pool) Get(key PoolKey, headers http.Header, proxyConfig *schemas.ProxyC
 		p.mu.Lock()
 		p.inFlight++
 		p.mu.Unlock()
+		conn.released.Store(false)
 		return conn, nil
 	}
 
@@ -138,9 +139,10 @@ func (p *Pool) reserveAndDial(key PoolKey, headers http.Header, proxyConfig *sch
 }
 
 // Return puts a connection back into the idle pool for reuse.
-// If the connection is expired or the pool is full, it is closed instead.
+// If the connection is expired or the pool is full, it is closed instead. A connection gives back
+// its capacity slot once: a Return or Discard after the first release is a no-op.
 func (p *Pool) Return(conn *UpstreamConn) {
-	if conn == nil || conn.IsClosed() {
+	if conn == nil || conn.IsClosed() || !conn.released.CompareAndSwap(false, true) {
 		return
 	}
 	if conn.freshOnly || p.isExpired(conn) {
@@ -176,14 +178,20 @@ func (p *Pool) Return(conn *UpstreamConn) {
 	p.idle[key] = append(conns, conn)
 }
 
-// Discard closes a connection without returning it to the pool.
+// Discard closes a connection without returning it to the pool and gives back its capacity slot,
+// once: a Discard or Return after the first release only closes it, so an error path and a
+// session teardown that both release the same connection cannot free two slots.
 func (p *Pool) Discard(conn *UpstreamConn) {
-	if conn != nil {
-		conn.Close()
-		p.mu.Lock()
-		p.inFlight--
-		p.mu.Unlock()
+	if conn == nil {
+		return
 	}
+	conn.Close()
+	if !conn.released.CompareAndSwap(false, true) {
+		return
+	}
+	p.mu.Lock()
+	p.inFlight--
+	p.mu.Unlock()
 }
 
 // Close shuts down the pool and closes all idle connections.

@@ -433,3 +433,33 @@ func TestPoolGetFreshNeverBorrowsAndRestoresCapacity(t *testing.T) {
 	assert.Same(t, seeded, again, "without a fresh checkout the seeded idle connection is reused")
 	pool.Discard(again)
 }
+
+// TestPoolReleasesAConnectionOnce pins that a checked-out connection gives back its capacity slot
+// exactly once, whichever release path runs first and however many run: Discard after Discard,
+// Return after Discard and Discard after Return leave the in-flight count at zero, never below,
+// so a double release on an error path cannot grow the pool past its limit.
+func TestPoolReleasesAConnectionOnce(t *testing.T) {
+	server := startTestWSServer(t)
+	defer server.Close()
+	key := PoolKey{Provider: schemas.OpenAI, KeyID: "k", Endpoint: "ws" + strings.TrimPrefix(server.URL, "http")}
+	for _, tc := range []struct {
+		name    string
+		release func(pool *Pool, c *UpstreamConn)
+	}{
+		{"discard twice", func(pool *Pool, c *UpstreamConn) { pool.Discard(c); pool.Discard(c) }},
+		{"discard then return", func(pool *Pool, c *UpstreamConn) { pool.Discard(c); pool.Return(c) }},
+		{"return fresh then discard", func(pool *Pool, c *UpstreamConn) { pool.Return(c); pool.Discard(c) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := NewPool(&schemas.WSPoolConfig{MaxIdlePerKey: 5, MaxTotalConnections: 2, IdleTimeoutSeconds: 300, MaxConnectionLifetimeSeconds: 3600})
+			defer pool.Close()
+			conn, err := pool.GetFresh(key, nil, nil)
+			require.NoError(t, err)
+			tc.release(pool, conn)
+			pool.mu.Lock()
+			inFlight := pool.inFlight
+			pool.mu.Unlock()
+			assert.Equal(t, 0, inFlight, "the slot is released once")
+		})
+	}
+}

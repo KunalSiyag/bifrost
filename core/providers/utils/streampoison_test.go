@@ -24,11 +24,79 @@ import (
 // can distinguish "the pool handed us a corrupt stream" from any other failure.
 var errNonSSE = errors.New("provider returned non-SSE response for streaming request")
 
+// acceptTracker reports which client sockets a fixture listener has accepted.
+type acceptTracker struct {
+	net.Listener
+	mu       sync.Mutex
+	accepted map[string]chan struct{} // client address -> signalled once accepted
+}
+
+// acceptTrackers maps a fixture's address to its tracker.
+var acceptTrackers sync.Map
+
+func (l *acceptTracker) signal(clientAddr string) chan struct{} {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ch, ok := l.accepted[clientAddr]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		l.accepted[clientAddr] = ch
+	}
+	return ch
+}
+
+func (l *acceptTracker) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		select {
+		case l.signal(conn.RemoteAddr().String()) <- struct{}{}:
+		default: // stale signal from an earlier socket on a reused port
+		}
+	}
+	return conn, err
+}
+
+// waitAccepted reports whether the listener accepted clientAddr within the bound.
+func (l *acceptTracker) waitAccepted(clientAddr string, bound time.Duration) bool {
+	defer func() {
+		l.mu.Lock()
+		delete(l.accepted, clientAddr)
+		l.mu.Unlock()
+	}()
+	select {
+	case <-l.signal(clientAddr):
+		return true
+	case <-time.After(bound):
+		return false
+	}
+}
+
+// dialAccepted dials until the fixture has accepted the socket. A connect
+// completes in the kernel before Accept runs, so a full backlog (128 on macOS)
+// can reset a socket the client already holds; handing that socket to a stream
+// would fail it for a reason unrelated to the pool.
+func dialAccepted(dial fasthttp.DialFunc, addr string) (net.Conn, error) {
+	for attempt := 0; ; attempt++ {
+		conn, err := dial(addr)
+		if err != nil {
+			return nil, err
+		}
+		tracker, ok := acceptTrackers.Load(addr)
+		if !ok || tracker.(*acceptTracker).waitAccepted(conn.LocalAddr().String(), time.Second) {
+			return conn, nil
+		}
+		_ = conn.Close()
+		if attempt == 4 {
+			return nil, fmt.Errorf("fixture %s did not accept a connection", addr)
+		}
+	}
+}
+
 // newSSETestServer starts a loopback server that emits `chunks` SSE frames at
 // `interval`, so a test can land a cancellation mid-body deterministically.
 func newSSETestServer(t *testing.T, chunks int, interval time.Duration) *httptest.Server {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
@@ -51,7 +119,15 @@ func newSSETestServer(t *testing.T, chunks int, interval time.Duration) *httptes
 		fmt.Fprint(w, "data: [DONE]\n\n")
 		flusher.Flush()
 	}))
-	t.Cleanup(srv.Close)
+	tracker := &acceptTracker{Listener: srv.Listener, accepted: map[string]chan struct{}{}}
+	addr := srv.Listener.Addr().String()
+	acceptTrackers.Store(addr, tracker)
+	srv.Listener = tracker
+	srv.Start()
+	t.Cleanup(func() {
+		srv.Close()
+		acceptTrackers.Delete(addr)
+	})
 	return srv
 }
 
@@ -112,7 +188,7 @@ func newTestStreamingClient(maxConnsPerHost int) (*fasthttp.Client, *connCounter
 	counter := &connCounter{}
 	inner := base.Dial
 	base.Dial = func(addr string) (net.Conn, error) {
-		conn, err := inner(addr)
+		conn, err := dialAccepted(inner, addr)
 		if err != nil {
 			return nil, err
 		}
